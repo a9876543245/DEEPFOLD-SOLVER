@@ -64,6 +64,11 @@ pub struct SolverRequest {
     /// headless API leaves it off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub serve: Option<bool>,
+    /// 2026-11-08: an in-memory session this solve replaces (a node-lock
+    /// re-solve). It is closed, and its process has exited, before the new
+    /// engine starts: the memory budget is one engine's. Never an engine arg.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replace_session: Option<u64>,
 
     // ---- Sprint 3 (resource policy guide): memory budget controls ----
     //

@@ -60,10 +60,24 @@ export function historyOf(steps: LineStep[], forCache = false): string {
   return steps.map(s => stepToken(s, forCache)).join(',');
 }
 
-/** The view of a solve's root. */
-export function rootView(resp: SolverResponse): NodeView {
+/** The view of a solve's root. The strategy-tree cache keeps grid labels
+ *  only; the response's own top-level strategies, which also hold specific
+ *  combos ("AhKs"), are the root's unless the solve asked for another node
+ *  (`history`). A presolve pack has no session to fetch those from. */
+export function rootView(resp: SolverResponse, request?: SolverRequest): NodeView {
   const e = resp.strategy_tree?.[''];
-  if (e && e.kind) return e as unknown as NodeView;
+  if (e && e.kind) {
+    const v = e as unknown as NodeView;
+    if (request?.history || hasVariants(v)) return v;
+    const labels = new Set(v.actions.map(a => a.label));
+    const specific = Object.entries(resp.combo_strategies ?? {}).filter(([k]) => k.length === 4);
+    // All or nothing: a combo keyed by actions this node does not have says
+    // the strategies belong to another node.
+    const fits = specific.length > 0 && specific.every(([, s]) =>
+      Object.keys(s).every(a => labels.has(a) || a === 'Not in range'));
+    if (!fits) return v;
+    return { ...v, combo_strategies: { ...v.combo_strategies, ...Object.fromEntries(specific) } };
+  }
   const n = resp.node;
   return {
     kind: n?.kind ?? 'player',
@@ -95,7 +109,7 @@ function hasSession(seg: Segment): boolean {
 
 /** The node after `steps` (relative to the segment root). */
 async function loadNode(seg: Segment, steps: LineStep[]): Promise<NodeView | null> {
-  if (steps.length === 0) return rootView(seg.response);
+  if (steps.length === 0) return rootView(seg.response, seg.request);
   const last = steps[steps.length - 1];
   if (last.action.next === 'terminal') {
     const before = await loadNode(seg, steps.slice(0, -1));
@@ -227,7 +241,7 @@ export function useTreeNav(solve: Solve) {
   /** A fresh solve becomes the whole line. */
   const start = useCallback((response: SolverResponse, request: SolverRequest) => {
     closeSessions(stateRef.current.segments.filter(s => s.response !== response));
-    commit([{ response, request, start: 0 }], [], rootView(response), null);
+    commit([{ response, request, start: 0 }], [], rootView(response, request), null);
   }, [commit]);
 
   const clear = useCallback(() => {
@@ -314,7 +328,7 @@ export function useTreeNav(solve: Solve) {
     if (!resp) return;   // cancelled or failed: still waiting for the card
     const cur = stateRef.current;
     if (cur.line !== steps || cur.view !== v) return;   // navigated meanwhile
-    commit([...segs, { response: resp, request, start: next.length }], next, rootView(resp), null);
+    commit([...segs, { response: resp, request, start: next.length }], next, rootView(resp, request), null);
   }), [run, commit, solve]);
 
   /** Go to the node after step `index` (with its card); -1 = the root. */
@@ -359,20 +373,36 @@ export function useTreeNav(solve: Solve) {
     if (segs.length === 0) return;
     const seg = segs[segs.length - 1];
     const request: SolverRequest = { ...seg.request, ...patch, serve: true };
-    const resp = await solve(request);
+    // 2026-11-08: the replaced solve's engine exits before the new one starts
+    // (the solve command closes it first), so the two trees are never in
+    // memory at once. From here the segment has its strategy-tree cache only,
+    // also when the re-solve is cancelled or fails.
+    const old = hasSession(seg) ? seg.response.session_id : undefined;
+    let shown = segs;
+    if (old != null) {
+      shown = [...segs.slice(0, -1), { ...seg, response: { ...seg.response, session_id: undefined } }];
+      stateRef.current = { ...stateRef.current, segments: shown };
+      setSegments(shown);
+    }
+    const resp = await solve(old != null ? { ...request, replace_session: old } : request);
     if (!resp) return;
     const fresh: Segment = { response: resp, request, start: seg.start };
-    closeSessions([seg]);
     const rel = steps.slice(seg.start);
-    if (a) {
-      const c = await loadChanceAfter(fresh, rel);
-      if (!c) throw new Error(NOT_AVAILABLE);
-      commit([...segs.slice(0, -1), fresh], steps, c.before, c.awaiting);
-      return;
+    try {
+      if (a) {
+        const c = await loadChanceAfter(fresh, rel);
+        if (!c) throw new Error(NOT_AVAILABLE);
+        commit([...shown.slice(0, -1), fresh], steps, c.before, c.awaiting);
+        return;
+      }
+      const node = await loadNode(fresh, rel);
+      if (!node) throw new Error(NOT_AVAILABLE);
+      commit([...shown.slice(0, -1), fresh], steps, node, null);
+    } catch (e) {
+      // The new solve is not shown: do not leave its engine running.
+      void closeSessions([fresh]);
+      throw e;
     }
-    const node = await loadNode(fresh, rel);
-    if (!node) throw new Error(NOT_AVAILABLE);
-    commit([...segs.slice(0, -1), fresh], steps, node, null);
   }), [run, commit, solve]);
 
   const segment = segments.length > 0 ? segments[segments.length - 1] : null;

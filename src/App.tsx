@@ -931,7 +931,9 @@ function App() {
             // The first solve's locks also carry into the next Solve.
             if (nav.segments.length === 1) setNodeLocks(locks);
             // Re-solve this street with the lock and come back to the node.
-            resolveSegment({ node_locks: JSON.stringify(locks) });
+            // Not while a solve runs: that one would refuse it, after the
+            // shown solve's session had been given up.
+            if (!loading) resolveSegment({ node_locks: JSON.stringify(locks) });
           }}
           onClose={() => setEditingNodeLock(null)}
         />

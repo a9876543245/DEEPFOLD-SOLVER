@@ -337,6 +337,19 @@ fn find_engine_binary() -> PathBuf {
     PathBuf::from("deepsolver_core.exe")
 }
 
+/// 2026-11-08: the session a solve replaces (`replace_session`) exits first,
+/// so the two solves never hold memory at once. A Stop pressed meanwhile ends
+/// the solve here, before any engine runs.
+async fn close_replaced(request: &SolverRequest) -> Result<(), String> {
+    if let Some(id) = request.replace_session {
+        close_session(Some(id)).await;
+        if CANCELLED.load(Ordering::SeqCst) {
+            return Err(CANCELLED_MESSAGE.to_string());
+        }
+    }
+    Ok(())
+}
+
 /// Run the solver engine with the given request, with automatic GPU→CPU fallback.
 ///
 /// Behavior:
@@ -351,6 +364,7 @@ pub async fn run_solver(
     app: Option<AppHandle>,
 ) -> Result<SolverResponse, String> {
     CANCELLED.store(false, Ordering::SeqCst);
+    close_replaced(request).await?;
     let first_attempt = request.backend.as_deref().unwrap_or("auto");
 
     match try_run_solver(request, None, app.as_ref()).await {
@@ -1117,6 +1131,33 @@ mod tests {
             .unwrap();
         assert_eq!(ended.unwrap_err(), SESSION_GONE);
         close_session(Some(live)).await;
+    }
+
+    /// 2026-11-08: a node-lock re-solve used to start its engine before the
+    /// replaced session's had exited, so both trees were in memory at once.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn replaced_session_exits_before_the_solve_starts() {
+        let id = u64::MAX - 3;
+        let session = fake_session(id, "set /p a=& set /p b=");
+        let pid = session.child.lock().await.id().expect("pid");
+        add_session(session).await;
+        let request: SolverRequest = serde_json::from_value(serde_json::json!({
+            "board": "AsKd7c", "pot_size": 100.0, "effective_stack": 200.0,
+            "iterations": 1, "exploitability": 0.0, "replace_session": id,
+        }))
+        .unwrap();
+        timeout(Duration::from_secs(10), close_replaced(&request))
+            .await
+            .expect("close_replaced hung")
+            .expect("close_replaced failed");
+        let list = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {}", pid), "/NH"])
+            .output()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&list.stdout).contains(&pid.to_string()),
+                "the replaced engine was still running when the solve would start");
+        assert_eq!(query_session(id, serde_json::json!({})).await.unwrap_err(), SESSION_GONE);
     }
 
     #[test]

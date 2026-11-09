@@ -26,7 +26,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <mutex>
 #include <sstream>
@@ -495,13 +497,74 @@ struct DeviceEquityBatch {
 
 // ---- Generic upload helpers ----
 
+// 2026-11-08: device allocations still held, and a fault hook to test that a
+// failed prepare gives every one of them back. DEEPSOLVER_GPU_FAIL_ALLOC=N
+// fails the N-th device allocation of the process; "N,copy" lets it succeed
+// and fails the fill (memset / memcpy) right after it instead.
+static std::atomic<long long> g_device_allocs_held{0};
+static std::atomic<long long> g_device_alloc_seq{0};
+static std::atomic<bool>      g_fail_next_fill{false};
+
+struct AllocFault { long long at = 0; bool fill = false; };
+static AllocFault alloc_fault() {
+    static const AllocFault f = [] {
+        AllocFault r;
+        if (const char* e = std::getenv("DEEPSOLVER_GPU_FAIL_ALLOC")) {
+            r.at   = std::atoll(e);
+            r.fill = std::strstr(e, ",copy") != nullptr;
+        }
+        return r;
+    }();
+    return f;
+}
+
+static cudaError_t device_malloc(void** p, size_t bytes) {
+    const AllocFault f = alloc_fault();
+    if (f.at > 0 && ++g_device_alloc_seq == f.at) {
+        if (!f.fill) return cudaErrorMemoryAllocation;
+        g_fail_next_fill = true;
+    }
+    const cudaError_t err = cudaMalloc(p, bytes);
+    if (err == cudaSuccess) ++g_device_allocs_held;
+    return err;
+}
+
+/// The fill after a device_malloc (memset / memcpy), failing on the hook.
+static cudaError_t device_fill(cudaError_t err) {
+    if (g_fail_next_fill.exchange(false)) return cudaErrorInvalidValue;
+    return err;
+}
+
+/// Unchecked like every teardown free (it runs from ~Impl()).
+static void release_device(void* p) {
+    if (p == nullptr) return;
+    cudaFree(p);
+    --g_device_allocs_held;
+}
+
+/// A helper that builds a multi-buffer device struct is all-or-nothing: on
+/// a throw before `dismiss()`, what it already allocated is freed (the
+/// caller's own rollback only sees the struct once it is returned).
+template <typename T>
+struct PartialAllocGuard {
+    T& obj;
+    void (*release)(T&);
+    bool armed = true;
+    void dismiss() { armed = false; }
+    ~PartialAllocGuard() { if (armed) release(obj); }
+};
+
 template <typename T>
 static T* upload_vector(const std::vector<T>& host) {
     if (host.empty()) return nullptr;
     T* d = nullptr;
-    CUDA_CHECK(cudaMalloc(&d, host.size() * sizeof(T)));
-    CUDA_CHECK(cudaMemcpy(d, host.data(), host.size() * sizeof(T),
-                           cudaMemcpyHostToDevice));
+    CUDA_CHECK(device_malloc(reinterpret_cast<void**>(&d), host.size() * sizeof(T)));
+    const cudaError_t err = device_fill(cudaMemcpy(
+        d, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice));
+    if (err != cudaSuccess) {
+        release_device(d);
+        throw ::deepsolver::gpu::CudaError(__FILE__, __LINE__, err);
+    }
     return d;
 }
 
@@ -509,18 +572,29 @@ template <typename T>
 static T* alloc_device_zero(size_t count) {
     if (count == 0) return nullptr;
     T* d = nullptr;
-    CUDA_CHECK(cudaMalloc(&d, count * sizeof(T)));
-    CUDA_CHECK(cudaMemset(d, 0, count * sizeof(T)));
+    CUDA_CHECK(device_malloc(reinterpret_cast<void**>(&d), count * sizeof(T)));
+    const cudaError_t err = device_fill(cudaMemset(d, 0, count * sizeof(T)));
+    if (err != cudaSuccess) {
+        release_device(d);
+        throw ::deepsolver::gpu::CudaError(__FILE__, __LINE__, err);
+    }
     return d;
 }
 
 template <typename T>
 static void free_device(T*& ptr) {
     if (ptr) {
-        cudaFree(ptr);
+        release_device(ptr);
         ptr = nullptr;
     }
 }
+
+// Defined further down; the PartialAllocGuards below need them first.
+static void free_tree(DeviceTree& dt);
+static void free_matchup(DeviceMatchup& dm);
+static void free_reach(DeviceReach& dr);
+static void free_locks(DeviceNodeLocks& dl);
+static void free_solver_state(DeviceSolverState& ds);
 
 // ---- Tree upload ----
 
@@ -547,15 +621,18 @@ static void free_runout_maps(DeviceRunoutMapsOwned& m) {
 static DeviceRunoutMapsOwned upload_runout_maps(const RunoutClassMaps* m) {
     DeviceRunoutMapsOwned d;
     if (m == nullptr || m->set_first.empty()) return d;
+    PartialAllocGuard<DeviceRunoutMapsOwned> guard{d, free_runout_maps};
     d.node_set  = upload_vector(m->node_set);
     d.set_first = upload_vector(m->set_first);
     d.set_count = upload_vector(m->set_count);
     d.maps      = upload_vector(m->maps);
+    guard.dismiss();
     return d;
 }
 
 static DeviceTree upload_tree(const FlatGameTree& tree) {
     DeviceTree dt;
+    PartialAllocGuard<DeviceTree> guard{dt, free_tree};
     dt.num_nodes = tree.total_nodes;
     dt.num_edges = tree.total_edges;
 
@@ -583,6 +660,7 @@ static DeviceTree upload_tree(const FlatGameTree& tree) {
     dt.bet_into           = upload_vector(tree.bet_into);
     dt.runout_weight      = upload_vector(tree.runout_weight);
     dt.matchup_idx        = upload_vector(tree.matchup_idx);
+    guard.dismiss();
     return dt;
 }
 
@@ -615,6 +693,7 @@ static DeviceMatchup upload_matchup(
     const std::vector<std::vector<int8_t>>* count_per_runout = nullptr)
 {
     DeviceMatchup dm;
+    PartialAllocGuard<DeviceMatchup> guard{dm, free_matchup};
     dm.num_canonical = static_cast<uint16_t>(weights.size());
     dm.num_runouts   = static_cast<uint32_t>(std::max<size_t>(1, ev_per_runout.size()));
 
@@ -631,12 +710,12 @@ static DeviceMatchup upload_matchup(
             complete = (*count_per_runout)[r].size() >= per_table;
         }
         if (complete) {
-            CUDA_CHECK(cudaMalloc(&dm.signed_count, total * sizeof(int8_t)));
+            CUDA_CHECK(device_malloc(reinterpret_cast<void**>(&dm.signed_count), total * sizeof(int8_t)));
             for (uint32_t r = 0; r < dm.num_runouts; ++r) {
-                CUDA_CHECK(cudaMemcpy(
+                CUDA_CHECK(device_fill(cudaMemcpy(
                     dm.signed_count + static_cast<size_t>(r) * per_table,
                     (*count_per_runout)[r].data(), per_table * sizeof(int8_t),
-                    cudaMemcpyHostToDevice));
+                    cudaMemcpyHostToDevice)));
             }
             dm.signed_count_valid = true;
         }
@@ -658,13 +737,13 @@ static DeviceMatchup upload_matchup(
         if (!tables.empty()) {
             dm.num_equity_tables = static_cast<uint32_t>(tables.size());
             const size_t bytes = per_table * sizeof(float) * tables.size();
-            CUDA_CHECK(cudaMalloc(&dm.equity, bytes));
+            CUDA_CHECK(device_malloc(reinterpret_cast<void**>(&dm.equity), bytes));
             for (size_t t = 0; t < tables.size(); ++t) {
-                CUDA_CHECK(cudaMemcpy(
+                CUDA_CHECK(device_fill(cudaMemcpy(
                     dm.equity + t * per_table,
                     (*equity_per_runout)[tables[t]].data(),
                     per_table * sizeof(float),
-                    cudaMemcpyHostToDevice));
+                    cudaMemcpyHostToDevice)));
             }
             dm.equity_slot = upload_vector(slot);
         }
@@ -713,10 +792,10 @@ static DeviceMatchup upload_matchup(
         // Allocate device buffers once. cudaMemset clears the missing-table
         // slices so partial inputs land on zero EV / zero valid (CFR treats
         // those as "no equity contribution", same as the old explicit fill).
-        CUDA_CHECK(cudaMalloc(&dm.matchup_ev,    bytes_per_buffer));
-        CUDA_CHECK(cudaMalloc(&dm.matchup_valid, bytes_per_buffer));
-        CUDA_CHECK(cudaMemset(dm.matchup_ev,    0, bytes_per_buffer));
-        CUDA_CHECK(cudaMemset(dm.matchup_valid, 0, bytes_per_buffer));
+        CUDA_CHECK(device_malloc(reinterpret_cast<void**>(&dm.matchup_ev),    bytes_per_buffer));
+        CUDA_CHECK(device_malloc(reinterpret_cast<void**>(&dm.matchup_valid), bytes_per_buffer));
+        CUDA_CHECK(device_fill(cudaMemset(dm.matchup_ev,    0, bytes_per_buffer)));
+        CUDA_CHECK(device_fill(cudaMemset(dm.matchup_valid, 0, bytes_per_buffer)));
 
         // Per-runout direct copy. No host flattened buffer.
         const size_t per_table_bytes = per_table * sizeof(float);
@@ -745,6 +824,7 @@ static DeviceMatchup upload_matchup(
         weights_f[i] = static_cast<float>(weights[i]);
     }
     dm.canonical_weights = upload_vector(weights_f);
+    guard.dismiss();
     return dm;
 }
 
@@ -908,6 +988,7 @@ static DeviceReach upload_reach(const std::vector<float>& ip_reach,
                                  const std::vector<float>& oop_reach)
 {
     DeviceReach dr;
+    PartialAllocGuard<DeviceReach> guard{dr, free_reach};
     dr.ip_reach  = upload_vector(ip_reach);
     dr.oop_reach = upload_vector(oop_reach);
 
@@ -925,6 +1006,7 @@ static DeviceReach upload_reach(const std::vector<float>& ip_reach,
     dr.live_ip      = upload_vector(li);
     dr.num_live_oop = static_cast<uint16_t>(lo.size());
     dr.num_live_ip  = static_cast<uint16_t>(li.size());
+    guard.dismiss();
     return dr;
 }
 
@@ -960,10 +1042,12 @@ static DeviceNodeLocks upload_locks(
         ++i;
     }
 
+    PartialAllocGuard<DeviceNodeLocks> guard{dl, free_locks};
     dl.node_indices     = upload_vector(node_idx);
     dl.combo_indices    = upload_vector(combo_idx);
     dl.strategies_flat  = upload_vector(flat);
     dl.strategy_offsets = upload_vector(offsets);
+    guard.dismiss();
     return dl;
 }
 
@@ -1063,7 +1147,7 @@ static void free_equity_batch(DeviceEquityBatch& eb) {
     // CUDA error rethrown from a destructor called std::terminate — the
     // process died without its JSON error and the app never retried on CPU.
     if (eb.tiles != nullptr) {
-        cudaFree(eb.tiles);
+        release_device(eb.tiles);
         eb.tiles = nullptr;
     }
     eb.num_terminals = 0;
@@ -1282,6 +1366,7 @@ static DeviceSolverState alloc_solver_state(uint32_t num_nodes,
                                               size_t gpu_budget_bytes)
 {
     DeviceSolverState ds;
+    PartialAllocGuard<DeviceSolverState> guard{ds, free_solver_state};
     size_t N  = num_nodes;
     size_t nc = num_canonical;
 
@@ -1386,6 +1471,7 @@ static DeviceSolverState alloc_solver_state(uint32_t num_nodes,
     }
 
     (void)max_actions;  // no longer part of state sizing (kept for signature stability)
+    guard.dismiss();
     return ds;
 }
 
@@ -2051,6 +2137,10 @@ void GpuBackend::prepare(const SolverContext& ctx) {
         impl_->host_tree = nullptr;
         impl_->prepared = false;
         impl_->finalized = false;
+        if (alloc_fault().at > 0) {
+            std::fprintf(stderr, "[gpu-alloc-fault] prepare failed; device allocations still held: %lld\n",
+                         static_cast<long long>(g_device_allocs_held.load()));
+        }
         throw;
     }
 }
@@ -2496,8 +2586,8 @@ void GpuBackend::iterate(int iteration) {
                 // says nothing; a structural bug is O(1) on this scale.
                 max_abs / std::max(1.0, max_dense), sum_ref);
         }
-        cudaFree(d_dense);
-        cudaFree(d_rb);
+        release_device(d_dense);
+        release_device(d_rb);
     }
 
     auto dump_traverser_hashes = [&](const char* tag) {

@@ -811,6 +811,15 @@ if(BUILD_TESTS)
         set_tests_properties(CliGpuReachRows PROPERTIES
             LABELS "smoke;gpu;memory" TIMEOUT 120)
 
+        # 2026-11-08: a GPU prepare failing at any device allocation (or its
+        # fill) gives back everything it held - the fault hook walks them all.
+        add_test(NAME CliGpuAllocRollback
+            COMMAND ${CMAKE_COMMAND}
+                -DEXE=$<TARGET_FILE:deepsolver_core> -DCASE=gpu_alloc_rollback
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_budget_gates.cmake)
+        set_tests_properties(CliGpuAllocRollback PROPERTIES
+            LABELS "smoke;gpu;memory" TIMEOUT 300)
+
         add_test(NAME CliEnumeratedGpuParity
             COMMAND ${CMAKE_COMMAND}
                 -DEXE=$<TARGET_FILE:deepsolver_core>

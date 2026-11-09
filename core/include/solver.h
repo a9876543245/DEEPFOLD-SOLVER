@@ -385,6 +385,10 @@ public:
         if (backend_) backend_->release_into(strategy_);
         backend_.reset();
     }
+    /// Drops the backend of a solve that threw: a backend that prepared
+    /// fully before the failure would otherwise hold its CPU state / VRAM
+    /// through the decomposed fallback. Nothing is read back from it.
+    void discard_backend() { backend_.reset(); }
 
     /// One node entry in the cached strategy tree. Mirrors the per-node
     /// fields of SolverResult so the frontend can render a node from this

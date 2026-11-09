@@ -579,6 +579,59 @@ elseif(CASE STREQUAL "gpu_reach_rows")
     "gpu_reach_rows: enumerated ${r_nodes} nodes at 2900 MB, state ${r_alloc} B "
     "== estimate")
 
+elseif(CASE STREQUAL "gpu_alloc_rollback")
+  # 2026-11-08: a GPU prepare that failed part-way used to keep what it had
+  # already allocated: the struct-building helpers (tree, matchup, reach,
+  # locks, solver state) only handed their buffers to the backend's rollback
+  # once they returned, and upload_vector / alloc_device_zero kept a buffer
+  # whose fill failed. The decomposed fallback then ran beside the leak.
+  # DEEPSOLVER_GPU_FAIL_ALLOC fails the N-th device allocation (",copy": its
+  # fill) and prepare reports what is still held; walk every N until a run
+  # no longer hits a fault. Locked, so the lock and current_strategy buffers
+  # are among them. Red on a build without the guards (held > 0).
+  set(base --board AsKd7c2h --pot 100 --stack 200
+           --oop-range AA,KK,AKs,KQs --ip-range QQ,JJ,AQs,KJs
+           --turn-sizes 0.5 --river-sizes 0.5 --backend gpu
+           --gpu-memory-mb 512 --host-memory-mb 512 --iterations 5
+           --exploitability 0 --postsolve none --no-strategy-tree --no-progress
+           --decompose-runouts off
+           --node-locks "[{\"history\":\"\",\"combo\":\"AcAd\",\"strategy\":[1,0,0]}]")
+  foreach(mode "" ",copy")
+    set(n 0)
+    set(walked FALSE)
+    while(NOT walked)
+      math(EXPR n "${n} + 1")
+      if(n GREATER 200)
+        message(FATAL_ERROR "gpu_alloc_rollback: still faulting at allocation 200")
+      endif()
+      set(ENV{DEEPSOLVER_GPU_FAIL_ALLOC} "${n}${mode}")
+      execute_process(COMMAND ${EXE} ${base}
+        OUTPUT_VARIABLE out ERROR_VARIABLE err RESULT_VARIABLE rc)
+      string(REGEX MATCH "still held: (-?[0-9]+)" hit "${err}")
+      if(NOT hit)
+        if(NOT rc EQUAL 0)
+          message(FATAL_ERROR "gpu_alloc_rollback: run ${n}${mode} failed without a fault rc=${rc}: ${err}${out}")
+        endif()
+        set(walked TRUE)
+      else()
+        if(NOT CMAKE_MATCH_1 EQUAL 0)
+          message(FATAL_ERROR
+            "gpu_alloc_rollback: allocation ${n}${mode} failed and ${CMAKE_MATCH_1} "
+            "device allocations were still held after prepare's rollback")
+        endif()
+        if(rc EQUAL 0 OR NOT "${out}${err}" MATCHES "CUDA error")
+          message(FATAL_ERROR "gpu_alloc_rollback: allocation ${n}${mode}: the CUDA error did not reach the caller (rc=${rc}): ${out}${err}")
+        endif()
+      endif()
+    endwhile()
+    math(EXPR points "${n} - 1")
+    if(points LESS 30)
+      message(FATAL_ERROR "gpu_alloc_rollback: only ${points} allocation points with mode '${mode}' - the hook is not engaged")
+    endif()
+    message(STATUS "gpu_alloc_rollback: ${points} allocation points (mode '${mode}'), each rolled back to 0 held")
+  endforeach()
+  unset(ENV{DEEPSOLVER_GPU_FAIL_ALLOC})
+
 elseif(CASE STREQUAL "peak_host_not_under")
   # The peak-host gate REJECTS solves whose predicted host footprint exceeds
   # the budget. It may be conservative; it must never be materially UNDER, or

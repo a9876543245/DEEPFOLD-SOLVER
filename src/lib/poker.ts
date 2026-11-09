@@ -112,6 +112,9 @@ export interface SolverRequest {
   /** Keep the solve in memory (engine --serve) so node / range queries
    *  (`query_node`, `query_ranges`) never re-solve. */
   serve?: boolean;
+  /** An in-memory session this solve replaces: the solve command closes it
+   *  (and waits for its engine to exit) before starting the new engine. */
+  replace_session?: number;
 
   // ---- Sprint 3 (resource policy guide): memory budget controls ----
   /** Preset: "safe" | "balanced" | "performance". Default "balanced".

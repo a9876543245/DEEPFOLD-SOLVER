@@ -2667,6 +2667,7 @@ static int run_main(int argc, char* argv[]) {
             }
             monolithic_ok = false;
             monolithic_err = e.what();
+            solver.discard_backend();
             std::cerr << "[decompose] monolithic solve failed ("
                       << monolithic_err << "); attempting decomposed fallback\n";
         }
