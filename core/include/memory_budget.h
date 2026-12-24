@@ -832,6 +832,18 @@ inline double estimate_gpu_iteration_seconds(const GpuIterationShape& s,
     return seconds * generation;
 }
 
+/// 2026-12-24: the street kernel (street_backend.h). Its time follows the
+/// regret entries it streams: 0.84 / 1.62 / 3.6 / 6.2 / 9.7 ms on flops with
+/// 44 / 147 / 358 / 742 / 1188 million of them (RTX 5090). Other generations
+/// by the same ratio as above (unmeasured).
+inline double estimate_street_iteration_seconds(uint64_t regret_entries,
+                                                int cuda_compute_capability)
+{
+    return (0.5e-3 + 7.8e-12 * static_cast<double>(regret_entries))
+        * estimated_throughput_ops_per_sec("cuda", 120)
+        / estimated_throughput_ops_per_sec("cuda", cuda_compute_capability);
+}
+
 namespace eta_detail {
 // Measured 2026-09-24 on a Ryzen 9 9950X3D (8 cores, AVX2, 96 MB L3),
 // levelized backend, alternating updates (ROADMAP "ETA recalibration",

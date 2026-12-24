@@ -514,6 +514,13 @@ struct SolverConfig {
     enum class StatePrecision { AUTO, FLOAT32, INT16 };
     StatePrecision state_precision = StatePrecision::AUTO;
 
+    /// 2026-12-24: which GPU kernel solves a flop. CLASSIC is GpuBackend,
+    /// STREET the street kernel (street_backend.h; an error when it cannot
+    /// solve the spot). AUTO takes STREET when it can and the spot is large
+    /// enough to pay for compiling it, or does not fit CLASSIC.
+    enum class GpuKernel { AUTO, CLASSIC, STREET };
+    GpuKernel gpu_kernel = GpuKernel::AUTO;
+
     /// 2026-09-12 (ROADMAP Next work 1): alternating (Gauss-Seidel) regret
     /// updates — the IP traversal re-derives every strategy after the OOP
     /// update instead of both traversers reading the iteration-start
@@ -920,6 +927,11 @@ struct SolveResources {
     /// 2026-10-08: "f32" or "int16" — the CFR state precision the solve ran
     /// with, or (--estimate-only) would run with (SolverConfig::state_precision).
     std::string state_precision = "f32";
+    /// 2026-12-24: "classic" or "street" (SolverConfig::gpu_kernel), empty on
+    /// CPU solves; and why a solve on the GPU, or one that AUTO moved from it
+    /// to the CPU, did not take the street kernel.
+    std::string gpu_kernel;
+    std::string gpu_kernel_reason;
 };
 
 /// One exploitability probe taken during the iteration loop (T0/0b).

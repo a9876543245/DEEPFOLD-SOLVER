@@ -16,6 +16,7 @@ DEEPFOLD-SOLVER 是 [DEEPFOLD](https://deepfold.co) 的桌面端 GTO solver。GP
 ### 引擎會吃滿你機器上的每一顆核心
 
 - **雙後端 DCFR** — 有 GPU 用 GPU、沒 GPU 用 CPU,輸出策略**逐位相同**。GPU 路徑內建 Turing / Ampere / Ada / Hopper 的原生 CUDA SASS,Blackwell 走 PTX-JIT 前向相容。CPU 路徑用 BFS-flat「levelized」CFR 後端,能線性 scale 到所有實體核心,不再卡 2 執行緒上限。
+- **為你的局面現寫的 GPU 程式** — 解翻牌時,引擎會照你設定的下注樹產生專用的 GPU kernel,並在你的電腦上當場編譯。通常比通用 kernel 快 4–5 倍,顯示記憶體只要約六分之一:在 RTX 5090 上,100bb 的 3-Bet 底池用 Standard 下注尺寸,約 3 秒、1–2 GB 就能精確解到 0.5% 底池;用 Lean 尺寸的單次加注底池約 4–6 秒、2–7 GB。第一次用一組新的尺寸會多花幾秒。
 - **Runtime CPUID 動態分派** — Haswell 之後的 CPU 跑 AVX2 kernel,更老的硬體自動 fallback 到 scalar。單一安裝檔、不需要另外編譯、2013 之前的 CPU 也不會啟動就 crash。
 - **每次 commit 都過 parity gate** — `reference vs levelized`、`scalar vs AVX2`、`單執行緒 vs 多執行緒` 三組路徑必須輸出 bit-identical 策略才能 build pass。快速路徑永遠不會悄悄偏離正確性 oracle。
 
@@ -131,7 +132,7 @@ GPU 跟 SIMD 都自動偵測:右上角狀態指示燈一眼看出 **CUDA** / **C
 - **Node.js 20+** + **npm**
 - **Rust 1.78+**(`rustup`)
 - **CMake 3.20+** + **MSVC 2022**(Windows)
-- **CUDA Toolkit 12.x**(選用 — CPU build 不需要)
+- **CUDA Toolkit 12.9 以上**(選用 — CPU build 不需要)
 
 ```sh
 git clone https://github.com/a9876543245/DEEPFOLD-SOLVER.git
@@ -152,7 +153,9 @@ npm run tauri dev
 > **注意**:內建的 GTO preflop 圖庫資料(`gto_output/`,~31MB)跟預編譯的
 > 引擎 sidecar(`src-tauri/binaries/`)**沒有放在這個 repo**,只在官方
 > 安裝檔裡有。從 source build 出來的版本不會有圖庫資料,除非你自己提供
-> `gto_output/` 目錄並符合相同 JSON schema。登入功能還需要在 build 環境
+> `gto_output/` 目錄並符合相同 JSON schema。請把你編譯出來的引擎,以及 CUDA
+> toolkit `bin\x64` 資料夾裡的 `nvrtc64_130_0.dll`、`nvrtc-builtins64_132.dll`
+> (當場編譯 GPU kernel 用的編譯器)放進 `src-tauri/binaries/`。登入功能還需要在 build 環境
 > 設 `DEEPFOLD_GOOGLE_CLIENT_SECRET` env var(沒設的話 OAuth 會在 runtime fail)。
 
 ## 支援

@@ -465,10 +465,13 @@ elseif(CASE STREQUAL "peak_host_model")
   #     device total is 29.8 GB, which a real card's free-VRAM probe would
   #     refuse — pin an explicit VRAM budget so this stays a HOST-model test
   #     (nothing is allocated on an --estimate-only run).
+  #
+  #     2026-12-24: pinned to the classic kernel, whose model this is: AUTO
+  #     takes the street kernel on this flop, which has its own.
   execute_process(
     COMMAND ${EXE} --pot 100 --stack 500 --board AsKd7c --iterations 200
             --estimate-only --backend gpu --host-memory-mb 18500
-            --gpu-memory-mb 40000
+            --gpu-memory-mb 40000 --gpu-kernel classic
     OUTPUT_VARIABLE gpu_out RESULT_VARIABLE gpu_rc ERROR_VARIABLE gpu_err)
   if(NOT gpu_rc EQUAL 0)
     message(FATAL_ERROR "gpu estimate failed rc=${gpu_rc}: ${gpu_err}")
@@ -550,10 +553,12 @@ elseif(CASE STREQUAL "gpu_reach_rows")
   # slot-keyed layout: red on c5083ccc / v4.2.1 (the ① gate collapsed it).
   # The real solve must also allocate exactly what the estimate priced
   # (Phase 0 contract), or the gate's verdict above means nothing.
+  # 2026-12-24: --gpu-kernel classic, because AUTO would turn to the street
+  # kernel when the classic one no longer fits.
   set(r_base --pot 100 --stack 300 --board AsKd7c --flop-sizes 0.75
              --turn-sizes 0.75 --river-sizes 0.75 --iterations 2
              --exploitability 0 --backend gpu --postsolve none
-             --no-strategy-tree --no-progress
+             --no-strategy-tree --no-progress --gpu-kernel classic
              --gpu-memory-mb 2900 --host-memory-mb 40000)
   execute_process(COMMAND ${EXE} ${r_base}
     OUTPUT_VARIABLE r_out RESULT_VARIABLE r_rc ERROR_VARIABLE r_err)
@@ -650,9 +655,10 @@ elseif(CASE STREQUAL "peak_host_not_under")
   # and then the estimate's probe charge is compared against a peak that never
   # paid it — the test would pass for the wrong reason (measured at +51% margin
   # while the real regime reads +12%). The engagement assertion below pins it.
+  # 2026-12-24: once per GPU kernel (KERNEL), as each has its own model.
   execute_process(
     COMMAND ${EXE} --pot 100 --stack 500 --board AsKd7c
-            --iterations 120 --backend gpu --no-progress
+            --iterations 120 --backend gpu --gpu-kernel ${KERNEL} --no-progress
             --host-memory-mb 16384
             --oop-range "AA:1,KK:1,QQ:1,JJ:1,TT:1,99:1,88:1,77:1,66:1,55:1,AKs:1,AQs:1,AJs:1,ATs:1,A5s:1,A4s:1,KQs:1,KJs:1,KTs:1,QJs:1,QTs:1,JTs:1,T9s:1,98s:1,AKo:1,AQo:1,AJo:1,KQo:1"
             --ip-range "JJ:1,TT:1,99:1,88:1,77:1,66:1,55:1,44:1,33:1,22:1,AQs:1,AJs:1,ATs:1,A9s:1,A8s:1,KQs:1,KJs:1,KTs:1,QJs:1,QTs:1,JTs:1,J9s:1,T9s:1,98s:1,87s:1,76s:1,AQo:1,AJo:1,KQo:1"
@@ -705,7 +711,7 @@ elseif(CASE STREQUAL "peak_host_not_under")
   endif()
   math(EXPR ph_margin "(${ph_est} - ${ph_meas}) * 100 / ${ph_meas}")
   message(STATUS
-    "peak_host_not_under: enumerated, live ${ph_live}/${ph_nc}, "
+    "peak_host_not_under (${KERNEL}): enumerated, live ${ph_live}/${ph_nc}, "
     "estimate +${ph_margin}% over measured peak RSS")
 
 elseif(CASE STREQUAL "cpu_strat_buffer")

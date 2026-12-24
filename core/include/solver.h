@@ -24,6 +24,7 @@
 #include "game_tree_builder.h"
 #include "isomorphism.h"
 #include "solver_backend.h"
+#include "street_backend.h"
 #include "cpu_backend.h"
 #include "cpu_backend_levelized.h"
 #include "showdown_rank_blocker.h"
@@ -196,6 +197,19 @@ inline void postsolve_parallel_for(
 // even per-iter so no iteration count rescues it.
 constexpr uint32_t kGpuAutoMinNodes = 256;        // below this → CPU (rivers, tiny spots)
 constexpr uint64_t kGpuAutoMinWork  = 150000;     // nodes × iters to amortize ~130ms prepare
+// 2026-12-24: nodes × live combos × iterations (200 at most: a targeted solve
+// rarely needs more) from which --gpu-kernel auto takes the street kernel.
+// Whole solves to 0.5% on the RTX 5090, classic / street / street the first
+// time (its kernels are compiled, then cached): 3.5e9 0.7 / 0.9 / 1.5 s, 7.2e9
+// 1.4 / 1.0 / 2.0 s, 1.1e10 1.4 / 1.1 / 1.8 s, 1.9e10 2.5 / 1.2 / 2.5 s, 4.3e10
+// 5.6 / 1.6 / 3.2 s, 3.0e11 44 / 5.2 / 8.5 s.
+constexpr double kStreetAutoMinWork = 1e10;
+// Compiling takes 1-5 s for menus with one or two sizes, half a minute for
+// many. So auto also asks that the solve would take the classic kernel (this
+// much work per second) at least half as long. Where that kernel cannot hold
+// the enumerated tree there is only the upper limit.
+constexpr double kClassicWorkPerSecond    = 1.3e10;
+constexpr double kStreetMaxCompileSeconds = 120.0;
 
 /// Node-count form: the projected ① gate (Solver::project_enumerated_tree)
 /// asks this before the enumerated tree exists.
@@ -688,6 +702,10 @@ private:
     /// resolution follows it; the reason becomes fallback_reason.
     bool auto_cpu_exact_ = false;
     std::string auto_cpu_exact_reason_;
+    /// 2026-12-24: this solve runs on the street kernel (street_backend.h);
+    /// else why not (resources.gpu_kernel_reason). See plan_street().
+    bool street_ = false;
+    std::string street_reject_;
     int actual_iterations_run_ = 0;
     /// T0/0b: exploitability-probe samples for the current solve. Filled only
     /// when config_.record_convergence is set; moved into the result and
@@ -858,6 +876,7 @@ private:
     /// decomposition, the only caller of the re-solve entry points today,
     /// never has: a forced iso is never compacted).
     bool ranges_fit_index_space() const {
+        if (street_) return false;   // its kernels and tables are made for one pair of ranges
         if (iso_.board_canonical == 0 ||
             iso_.num_canonical >= iso_.board_canonical) return true;
         const auto& combo_table = get_combo_table();
@@ -935,7 +954,7 @@ private:
         uint64_t player_slots, uint64_t host_matchup,
         bool device_dense_upload, uint64_t equity_tables,
         uint64_t signed_count_tables, const TreeStats& stats,
-        bool q16) const;
+        bool q16, const StreetBackend* street = nullptr) const;
 
     /// 2026-10-08: check_enumerated_fit() at the state precision the solve
     /// will run with — the configured one, or under AUTO float when that
@@ -1088,6 +1107,18 @@ private:
         const FlatGameTree& collapsed,
         const std::vector<std::array<uint8_t, 4>>& range_perms) const;
 
+    /// 2026-12-24: the street kernel for this flop, planned but not started,
+    /// when SolverConfig::gpu_kernel, the spot and the budgets allow it; else
+    /// null, with the reason in street_reject_. `classic_exact`: the classic
+    /// GPU kernel can hold the enumerated tree.
+    std::unique_ptr<StreetBackend> plan_street(
+        const EnumeratedProjection& proj, BackendType planned, bool classic_exact);
+    /// Where node values come from: the strategy's own source, or null for
+    /// the CPU traversal.
+    const StrategySource* value_source() const {
+        return config_.force_cpu_postsolve ? nullptr : strategy_.source();
+    }
+
     /// B1a inc 3: does a GPU solve of this config keep a materialized
     /// current_strategy buffer? Only node-locked solves do — GpuBackend
     /// decides from the RESOLVED locks, which are a subset of the configured
@@ -1187,7 +1218,13 @@ private:
     uint64_t host_matchup_bytes() const {
         return estimated_host_matchup_bytes(matchup_ev_per_runout_.size(),
                                             matchup_dense_materialized_,
-                                            matchup_equity_count());
+                                            all_in_tables_used() ? matchup_equity_count() : 0);
+    }
+
+    /// 2026-12-24: the street kernel deals the cards of an all-in instead of
+    /// reading its equity table, so only the CPU postsolve needs the tables.
+    bool all_in_tables_used() const {
+        return !street_ || config_.force_cpu_postsolve;
     }
 
     /// Blocker-path terminal evaluation shared by the BR and EV sweeps
@@ -1463,7 +1500,8 @@ inline Solver::EnumeratedFit Solver::check_enumerated_fit(
     BackendType planned, uint64_t tables, uint64_t player_nodes,
     uint64_t player_slots, uint64_t host_matchup,
     bool device_dense_upload, uint64_t equity_tables,
-    uint64_t signed_count_tables, const TreeStats& stats, bool q16) const
+    uint64_t signed_count_tables, const TreeStats& stats, bool q16,
+    const StreetBackend* street) const
 {
     const uint64_t nc      = iso_.num_canonical;
     const uint64_t total_n = stats.total_nodes;
@@ -1480,7 +1518,8 @@ inline Solver::EnumeratedFit Solver::check_enumerated_fit(
         + (final_strategy_is_view(planned)
                ? 0
                : memory_budget::bytes_for_live_final_strategy(
-                     bytes_for_final_strategy(player_slots, nc, player_nodes),
+                     street ? street->host_bytes
+                            : bytes_for_final_strategy(player_slots, nc, player_nodes),
                      planned == BackendType::GPU,
                      host_probe_copies(planned)))
         + memory_budget::kHostProcessOverheadBytes;
@@ -1517,7 +1556,7 @@ inline Solver::EnumeratedFit Solver::check_enumerated_fit(
         // probe free VRAM with the same 0.80 headroom GpuBackend applies; a
         // 0 probe (no device / driver failure) skips the device check and
         // leaves it to the existing prepare error paths.
-        device_needed = bytes_for_gpu_device_total(
+        device_needed = street ? street->device_bytes : bytes_for_gpu_device_total(
             total_n, stats.total_edges, player_slots, tables, nc,
             device_dense_upload, gpu_materializes_strategy(),
             stats.value_rows, memory_budget::gpu_value_regions(config_.alternating_updates),
@@ -1549,6 +1588,62 @@ inline Solver::EnumeratedFit Solver::check_enumerated_fit(
     return f;
 }
 
+inline std::unique_ptr<StreetBackend> Solver::plan_street(
+    const EnumeratedProjection& proj, BackendType planned, bool classic_exact)
+{
+    using Kernel = SolverConfig::GpuKernel;
+    const bool forced = config_.gpu_kernel == Kernel::STREET;
+    const double work = static_cast<double>(proj.nodes) * iso_.num_canonical
+        * std::min(config_.max_iterations, 200);
+    std::unique_ptr<StreetBackend> street;
+    std::string why;
+    if (planned != BackendType::GPU) {
+        why = "not a GPU solve";
+    } else if (config_.gpu_kernel == Kernel::CLASSIC) {
+        why = "--gpu-kernel classic";
+    } else if (config_.iso_mode != IsoMode::Exact || forced_iso_ != nullptr) {
+        why = "merged hand classes";
+    } else if (!config_.node_locks.empty()) {
+        why = "node locks";
+    } else if (config_.dcfr_schedule != SolverConfig::DcfrSchedule::POSTFLOP_STYLE ||
+               !config_.alternating_updates) {
+        why = "not the default CFR schedule";
+    } else if (config_.state_precision != SolverConfig::StatePrecision::AUTO) {
+        why = "--state-precision";
+    } else if (!forced && classic_exact && work < kStreetAutoMinWork) {
+        why = "a small spot";
+    } else {
+        try {
+            street = plan_street_backend(config_);
+            if (street->nodes != proj.nodes) {
+                throw std::logic_error("its tree has " + std::to_string(street->nodes) +
+                    " nodes, not " + std::to_string(proj.nodes));
+            }
+            if (!forced && ((classic_exact && work / kClassicWorkPerSecond < 0.5 * street->compile_seconds) ||
+                            street->compile_seconds > kStreetMaxCompileSeconds)) {
+                throw std::runtime_error("compiling for this menu takes about " +
+                    std::to_string(std::lround(street->compile_seconds)) + " s");
+            }
+            const EnumeratedFit fit = check_enumerated_fit(
+                planned, proj.tables, proj.player_nodes, proj.player_slots,
+                estimated_host_matchup_bytes(proj.tables, terminal_dense_forced(),
+                    config_.force_cpu_postsolve ? proj.equity_tables : 0),
+                false, 0, 0, proj.stats, false, street.get());
+            if (!fit.fits) {
+                throw std::runtime_error("needs " + std::to_string(fit.needed >> 20) +
+                    " MB of " + fit.label + ", " + std::to_string(fit.budget >> 20) +
+                    " MB available");
+            }
+        } catch (const std::exception& e) {
+            why = e.what();
+        }
+    }
+    if (why.empty()) return street;
+    if (forced) throw std::invalid_argument("--gpu-kernel street: " + why);
+    street_reject_ = why;
+    return nullptr;
+}
+
 inline SolverResult Solver::solve(ProgressCallback progress_cb) {
     using Clock = std::chrono::high_resolution_clock;
 
@@ -1563,6 +1658,8 @@ inline SolverResult Solver::solve(ProgressCallback progress_cb) {
     strategy_ = {};   // may view the backend this solve replaces
     state_q16_ = config_.state_precision == SolverConfig::StatePrecision::INT16;
     auto_cpu_exact_ = false;
+    street_ = false;
+    street_reject_ = "not a flop";
 
     auto elapsed_since = [](Clock::time_point begin, Clock::time_point end) {
         return std::chrono::duration<float, std::milli>(end - begin).count();
@@ -1630,6 +1727,8 @@ inline SolverResult Solver::solve(ProgressCallback progress_cb) {
     // ever skip a build the measured gate would have collapsed anyway.
     std::string state_gate_diag;
     bool projected_collapse = false;
+    std::unique_ptr<StreetBackend> street;
+    float street_start_ms = 0.0f;
     if (config_.board_size == 3) {
         GameTreeBuilder probe(config_);
         probe.set_runout_group(iso_.runout_perms);
@@ -1653,7 +1752,26 @@ inline SolverResult Solver::solve(ProgressCallback progress_cb) {
                                          proj.equity_tables),
             step2_plan.device_dense_upload, proj.equity_tables,
             signed_count_device_tables(step2_plan, proj.tables), proj.stats);
-        if (!fit.fits) {
+        street = plan_street(proj, planned, fit.fits && !auto_cpu_exact_);
+        if (street) {
+            const auto street_start = Clock::now();
+            backend_.reset();   // the device memory of a previous solve
+            try {
+                street->start();
+            } catch (const std::exception& e) {
+                if (config_.gpu_kernel == SolverConfig::GpuKernel::STREET) throw;
+                street_reject_ = e.what();
+                street.reset();
+            }
+            street_start_ms = elapsed_since(street_start, Clock::now());
+        }
+        if (street) {
+            street_ = true;
+            state_q16_ = auto_cpu_exact_ = false;   // the classic kernel's answers
+            builder.set_memory_policy(iso_.num_canonical, config_.memory_budget,
+                                      matchup_bytes_per_cell(config_, iso_),
+                                      /*host_dense_matchup=*/false);
+        } else if (!fit.fits) {
             char buf[320];
             snprintf(buf, sizeof(buf),
                 "Enumerated runout tree needs ~%.2f GB %s "
@@ -1669,6 +1787,8 @@ inline SolverResult Solver::solve(ProgressCallback progress_cb) {
             tree_ = std::move(collapsed);
             projected_collapse = true;
         }
+    } else if (config_.gpu_kernel == SolverConfig::GpuKernel::STREET) {
+        throw std::invalid_argument("--gpu-kernel street: " + street_reject_);
     }
     if (!projected_collapse) tree_ = builder.build();
     // A collapsed tree (the projection above or the builder's own runout
@@ -1679,7 +1799,7 @@ inline SolverResult Solver::solve(ProgressCallback progress_cb) {
         auto_cpu_exact_ = false;
     }
     stage_end = Clock::now();
-    timing.tree_build_ms = elapsed_since(stage_start, stage_end);
+    timing.tree_build_ms = elapsed_since(stage_start, stage_end) - street_start_ms;
     timing.tree_nodes = tree_.total_nodes;
     timing.tree_edges = tree_.total_edges;
 
@@ -1742,7 +1862,7 @@ inline SolverResult Solver::solve(ProgressCallback progress_cb) {
     // re-lists the same canonical runouts) and would collapse boards that
     // actually fit. The wasted precompute on a gated board is bounded by
     // the builder's own matchup cap (≤ host_bytes/2).
-    if (!tree_.runout_approximated && config_.board_size == 3) {
+    if (!street && !tree_.runout_approximated && config_.board_size == 3) {
         const uint64_t nc      = iso_.num_canonical;
         const uint64_t tables  = std::max<uint64_t>(matchup_ev_per_runout_.size(), 1);
         uint64_t player_n = 0;
@@ -1878,6 +1998,11 @@ inline SolverResult Solver::solve(ProgressCallback progress_cb) {
         // (one copy since 2026-10-07).
         comp_final_strategy = bytes_for_final_strategy(
             gate_player_slots, nc, gate_player_nodes);
+        if (street) {
+            comp_gpu_state      = street->state_bytes;
+            comp_device_total   = street->device_bytes;
+            comp_final_strategy = street->host_bytes;
+        }
 
         // Output plan (review round 2): only price the navigation cache +
         // full JSON when the caller will emit them. A --no-strategy-tree
@@ -1998,8 +2123,8 @@ inline SolverResult Solver::solve(ProgressCallback progress_cb) {
     BackendType selected_backend = backend_type_;
     if (backend_type_ == BackendType::AUTO) {
         // 2026-10-15: an enumerated flop the ① gate sent to the CPU stays there.
-        const bool want_gpu = !auto_cpu_exact_ && should_auto_select_gpu(
-            config_, tree_, matchup_ev_per_runout_.size());
+        const bool want_gpu = street || (!auto_cpu_exact_ && should_auto_select_gpu(
+            config_, tree_, matchup_ev_per_runout_.size()));
         selected_backend = want_gpu ? BackendType::GPU : BackendType::CPU;
         if (auto_cpu_exact_) fallback_reason = auto_cpu_exact_reason_;
 
@@ -2101,7 +2226,9 @@ inline SolverResult Solver::solve(ProgressCallback progress_cb) {
         throw std::runtime_error(msg);
     }
 
-    backend_ = create_backend(selected_backend);
+    const double street_iteration_s = street ? street->iteration_seconds : 0.0;
+    if (street) backend_ = std::move(street);
+    else backend_ = create_backend(selected_backend);
     if (!backend_) backend_ = std::make_unique<CpuBackend>();
 
     // v1.5.0 Phase 4: if AUTO/CPU resolved to a CPU backend AND user picked
@@ -2125,7 +2252,7 @@ inline SolverResult Solver::solve(ProgressCallback progress_cb) {
     // user sees) and before the backend uploads them.
     {
         const auto eq_start = Clock::now();
-        build_equity_tables();
+        if (all_in_tables_used()) build_equity_tables();
         timing.precompute_matchups_ms += elapsed_since(eq_start, Clock::now());
     }
 
@@ -2133,7 +2260,7 @@ inline SolverResult Solver::solve(ProgressCallback progress_cb) {
     SolverContext ctx = make_context();
     backend_->prepare(ctx);
     stage_end = Clock::now();
-    timing.backend_prepare_ms = elapsed_since(stage_start, stage_end);
+    timing.backend_prepare_ms = elapsed_since(stage_start, stage_end) + street_start_ms;
     if (rss_probe_) rss_after_prepare_bytes_ = rss_probe_();
 
     // Step 5: run DCFR iterations through backend
@@ -2368,8 +2495,10 @@ inline SolverResult Solver::solve(ProgressCallback progress_cb) {
     // recompute a number we already hold. Skip it (and let combo_evs run
     // uncontended), reusing the probe's exploitability_pct_. Saves a full
     // best-response pass (~150-300ms on turn/river) on every such solve.
+    // Not on the street kernel: its finalize() evens out hands that differ
+    // only in suits the board does not tell apart, and measuring is ~10 ms.
     const bool exploit_from_probe =
-        (early_stop_reason == "exploit_target") && resolved_locks_.empty();
+        (early_stop_reason == "exploit_target") && resolved_locks_.empty() && !street_;
     const bool need_final_exploit =
         config_.compute_exploitability && !exploit_from_probe;
 
@@ -2463,7 +2592,7 @@ inline SolverResult Solver::solve(ProgressCallback progress_cb) {
         // copy (adds the category byte and, under signed compression, the
         // int8 count matrix). PR-4: zero when the refined plan says the
         // rank-blocker serves every terminal (no dense upload happens).
-        r.estimated_gpu_matchup_bytes    = (terminal_plan_.device_dense_upload
+        r.estimated_gpu_matchup_bytes    = street_ ? 0 : (terminal_plan_.device_dense_upload
             ? bytes_for_matchup_tables(
                   matchup_ev_per_runout_.size(), iso_.num_canonical,
                   2ULL * sizeof(float))
@@ -2471,7 +2600,7 @@ inline SolverResult Solver::solve(ProgressCallback progress_cb) {
             + bytes_for_equity_tables(matchup_equity_count(), iso_.num_canonical)
             + signed_count_device_tables(terminal_plan_, matchup_ev_per_runout_.size())
                   * static_cast<uint64_t>(iso_.num_canonical) * iso_.num_canonical;
-        r.matchup_equity_tables          = matchup_equity_count();
+        r.matchup_equity_tables          = all_in_tables_used() ? matchup_equity_count() : 0;
         r.terminal_representation        = terminal_plan_.label();
         r.host_dense_matchup             = matchup_dense_materialized_;
         r.estimated_strategy_tree_bytes  = gate_est.strategy_tree_ev_bytes;
@@ -2555,7 +2684,7 @@ inline SolverResult Solver::solve(ProgressCallback progress_cb) {
             }
         }
 
-        const double iteration_s = estimated_iteration_seconds(
+        const double iteration_s = street_ ? street_iteration_s : estimated_iteration_seconds(
             backend_label_lc, cc, cpu_eff, terminal_plan_);
         r.estimated_iteration_ms  = iteration_s * 1000.0;
         r.estimated_solve_seconds =
@@ -2570,7 +2699,13 @@ inline SolverResult Solver::solve(ProgressCallback progress_cb) {
                 ? "levelized" : "reference";
             r.cpu_threads_effective = cpu_eff;
         }
-        r.state_precision = state_q16_ ? "int16" : "f32";
+        r.state_precision = (state_q16_ || street_) ? "int16" : "f32";
+        if (selected_backend == BackendType::GPU) {
+            r.gpu_kernel = street_ ? "street" : "classic";
+        }
+        if (!street_ && (selected_backend == BackendType::GPU || auto_cpu_exact_)) {
+            r.gpu_kernel_reason = street_reject_;
+        }
 
         result.resources = std::move(r);
     }
@@ -2773,6 +2908,8 @@ inline double Solver::estimated_iteration_seconds(
 inline SolveResources Solver::estimate_only() {
     state_q16_ = config_.state_precision == SolverConfig::StatePrecision::INT16;
     auto_cpu_exact_ = false;
+    street_ = false;
+    street_reject_ = "not a flop";
     iso_ = compute_isomorphism(config_.board.data(), config_.board_size,
                                &iso_constraints(), config_.iso_mode);
 
@@ -2792,7 +2929,7 @@ inline SolveResources Solver::estimate_only() {
     }
     const TerminalRepresentationPlan est_plan =
         plan_terminal_representation(config_, iso_);
-    const bool est_host_dense =
+    bool est_host_dense =
         host_dense_matchup_required(est_plan, iso_, oop_reach_, ip_reach_);
 
     GameTreeBuilder builder(config_);
@@ -2806,6 +2943,7 @@ inline SolveResources Solver::estimate_only() {
     // skips the same enumerated builds the solve skips (and prices the
     // same collapsed tree). See project_enumerated_tree().
     bool projected_collapse = false;
+    std::unique_ptr<StreetBackend> street;
     if (config_.board_size == 3) {
         GameTreeBuilder probe(config_);
         probe.set_runout_group(iso_.runout_perms);
@@ -2829,10 +2967,19 @@ inline SolveResources Solver::estimate_only() {
                                          proj.equity_tables),
             est_plan.device_dense_upload, proj.equity_tables,
             signed_count_device_tables(est_plan, proj.tables), proj.stats);
-        if (!fit.fits) {
+        street = plan_street(proj, planned, fit.fits && !auto_cpu_exact_);
+        if (street) {   // as in solve()
+            street_ = true;
+            state_q16_ = auto_cpu_exact_ = est_host_dense = false;
+            builder.set_memory_policy(iso_.num_canonical, config_.memory_budget,
+                                      matchup_bytes_per_cell(config_, iso_),
+                                      est_host_dense);
+        } else if (!fit.fits) {
             tree_ = std::move(collapsed);
             projected_collapse = true;
         }
+    } else if (config_.gpu_kernel == SolverConfig::GpuKernel::STREET) {
+        throw std::invalid_argument("--gpu-kernel street: " + street_reject_);
     }
     if (!projected_collapse) tree_ = builder.build();
     // A collapsed tree (the projection above or the builder's own runout
@@ -2915,7 +3062,7 @@ inline SolveResources Solver::estimate_only() {
             std::sort(sig.begin(), sig.end());
             eq_sigs.insert(std::move(sig));
         }
-        equity_tables_exact = static_cast<uint64_t>(eq_sigs.size());
+        equity_tables_exact = all_in_tables_used() ? static_cast<uint64_t>(eq_sigs.size()) : 0;
     };
     recount_tree();
 
@@ -2925,7 +3072,7 @@ inline SolveResources Solver::estimate_only() {
     // collapses — "host_oom_likely" on every rainbow board. Same
     // check_enumerated_fit() the solve uses, so the two cannot disagree.
     // No precompute here: the table count comes from the walk above.
-    if (!tree_.runout_approximated && config_.board_size == 3) {
+    if (!street && !tree_.runout_approximated && config_.board_size == 3) {
         BackendType planned = backend_type_;
         if (planned == BackendType::AUTO) {
             planned = should_auto_select_gpu(config_, tree_, matchup_tables_exact)
@@ -2996,6 +3143,11 @@ inline SolveResources Solver::estimate_only() {
         gpu_value_rows_est, memory_budget::gpu_value_regions(config_.alternating_updates),
         equity_tables_exact,
         signed_count_device_tables(est_plan, matchup_count_est));
+    if (street) {
+        r.estimated_gpu_state_bytes    = street->state_bytes;
+        r.estimated_gpu_matchup_bytes  = 0;
+        r.estimated_device_total_bytes = street->device_bytes;
+    }
 
     // Output plan (review round 2): only price the navigation cache + full
     // JSON when the caller will emit them.
@@ -3021,8 +3173,8 @@ inline SolveResources Solver::estimate_only() {
     if (!gpu_downgrade_reason_.empty()) r.fallback_reason = gpu_downgrade_reason_;
     if (backend_type_ == BackendType::AUTO) {
         // 2026-10-15: same routing as solve() step 4.
-        const bool want_gpu = !auto_cpu_exact_ &&
-            should_auto_select_gpu(config_, tree_, matchup_count_est);
+        const bool want_gpu = street || (!auto_cpu_exact_ &&
+            should_auto_select_gpu(config_, tree_, matchup_count_est));
         predicted_backend = want_gpu ? BackendType::GPU : BackendType::CPU;
         if (auto_cpu_exact_) {
             r.fallback_reason = auto_cpu_exact_reason_;
@@ -3083,11 +3235,18 @@ inline SolveResources Solver::estimate_only() {
     }
 
     r.ops_per_iteration = ops_per_solve_iteration(player_nodes, kOpsModelActions, nc);
-    const double iteration_s =
-        estimated_iteration_seconds(lc, cc, cpu_eff, est_plan);
+    const double iteration_s = street
+        ? street->iteration_seconds
+        : estimated_iteration_seconds(lc, cc, cpu_eff, est_plan);
     r.estimated_iteration_ms  = iteration_s * 1000.0;
     r.estimated_solve_seconds =
         estimate_solve_seconds(iteration_s, config_.max_iterations);
+    // The street kernel iterates so fast that the rest counts: compiling (the
+    // first solve of a menu), building the tree, start and output.
+    if (street) {
+        r.estimated_solve_seconds += street->compile_seconds + 1.3 +
+            0.4e-6 * static_cast<double>(total_n);
+    }
 
     // v1.4.0 Phase 2: same CPU mode diagnostics on the estimate-only path.
     if (predicted_backend != BackendType::GPU) {
@@ -3124,7 +3283,8 @@ inline SolveResources Solver::estimate_only() {
     gate_est.device_total_bytes     = gpu_final ? r.estimated_device_total_bytes : 0;
     gate_est.final_strategy_bytes   =
         final_strategy_is_view(gpu_final ? BackendType::GPU : BackendType::CPU)
-            ? 0 : bytes_for_final_strategy(player_slots, nc, player_nodes);
+            ? 0 : street ? street->host_bytes
+                         : bytes_for_final_strategy(player_slots, nc, player_nodes);
     gate_est.gpu_backend            = gpu_final;
     // Mirrors build_footprint() in solve() — see the note there.
     gate_est.exploit_probe_runs     = host_probe_copies(
@@ -3152,7 +3312,9 @@ inline SolveResources Solver::estimate_only() {
         r.estimated_cpu_state_bytes = cpu_state_at(true);
         gate_est.cpu_state_bytes = r.estimated_cpu_state_bytes;
     }
-    r.state_precision               = state_q16_ ? "int16" : "f32";
+    r.state_precision               = (state_q16_ || street_) ? "int16" : "f32";
+    if (gpu_final) r.gpu_kernel = street_ ? "street" : "classic";
+    if (!street_ && (gpu_final || auto_cpu_exact_)) r.gpu_kernel_reason = street_reject_;
     r.estimated_peak_host_bytes     = gate_est.total_host_bytes();
     r.estimated_overhead_bytes      = gate_est.process_overhead_bytes;
     BudgetDecision d = evaluate_budget(gate_est, config_.memory_budget);
@@ -3541,10 +3703,12 @@ inline void Solver::precompute_matchups(bool force_dense) {
     //   - the ORDERING TRAP: the refined plan does not exist yet, so this
     //     consults the STATIC plan. solve() re-checks after refinement and
     //     rebuilds (force_dense) on the rare demote-to-dense edge.
+    //   - the street kernel reads none of them, whatever the ranges.
     matchup_dense_materialized_ = force_dense
-        || host_dense_matchup_required(
-               plan_terminal_representation(config_, iso_),
-               iso_, oop_reach_, ip_reach_);
+        || (street_ ? terminal_dense_forced()
+                    : host_dense_matchup_required(
+                          plan_terminal_representation(config_, iso_),
+                          iso_, oop_reach_, ip_reach_));
     const bool build_dense = matchup_dense_materialized_;
     const uint64_t bytes_per_matchup_cell =
         matchup_bytes_per_cell(config_, iso_);
@@ -4157,6 +4321,9 @@ inline void Solver::postsolve_terminal_values(
     // the equity table — never on the current board's ranks. Same linear
     // payoff, eq already carries the compatibility fraction; the B term needs
     // the plain compatibility sum, which the fold blocker provides.
+    if (!all_in_tables_used() && m < matchup_equity_needed_.size() && matchup_equity_needed_[m]) {
+        throw std::logic_error("the CPU postsolve of a street kernel solve needs force_cpu_postsolve");
+    }
     if (m < matchup_equity_per_runout_.size() &&
         matchup_equity_per_runout_[m].size() == static_cast<std::size_t>(nc) * nc) {
         const float* eq = matchup_equity_per_runout_[m].data();
@@ -5058,7 +5225,8 @@ Solver::node_combo_evs(uint32_t node_idx) const {
     const std::vector<float> acting_reach = (persp == 0) ? roop : rip;
     std::map<uint32_t, std::vector<float>> vals, opp;
     const std::set<uint32_t> only{node_idx};
-    cpu_ev_traverse(node_idx, persp, roop, rip, &vals, &only, &opp);
+    if (const StrategySource* s = value_source()) s->values(persp, only, vals, opp);
+    else cpu_ev_traverse(node_idx, persp, roop, rip, &vals, &only, &opp);
     const auto v = vals.find(node_idx);
     const auto m = opp.find(node_idx);
     if (v == vals.end() || m == opp.end()) return out;
@@ -5221,7 +5389,8 @@ inline ComboAnalysis Solver::analyze_combo(const std::string& combo_str,
         const std::set<uint32_t> only{node_idx};
         auto r_oop = oop_reach_;
         auto r_ip  = ip_reach_;
-        cpu_ev_traverse(0, persp, r_oop, r_ip, &vals, &only, &opp);
+        if (const StrategySource* s = value_source()) s->values(persp, only, vals, opp);
+        else cpu_ev_traverse(0, persp, r_oop, r_ip, &vals, &only, &opp);
     }
     const auto v = vals.find(node_idx);
     const auto m = opp.find(node_idx);
@@ -5416,7 +5585,10 @@ Solver::build_strategy_tree(int max_player_depth, StrategyTreeEvMode ev_mode,
     // depth and with the hand's blocker share.
     std::map<uint32_t, std::vector<float>> node_opp_oop;  // OOP-acting nodes → IP compat mass there
     std::map<uint32_t, std::vector<float>> node_opp_ip;   // IP-acting nodes  → OOP compat mass there
-    if (need_evs) {
+    if (const StrategySource* s = need_evs ? value_source() : nullptr) {
+        s->values(0, visible_nodes, node_vals_oop, node_opp_oop);
+        s->values(1, visible_nodes, node_vals_ip, node_opp_ip);
+    } else if (need_evs) {
         const std::set<uint32_t>* filter =
             (ev_mode == StrategyTreeEvMode::VISIBLE) ? &visible_nodes : nullptr;
         auto roop = oop_reach_, rip = ip_reach_;

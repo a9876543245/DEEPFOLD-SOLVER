@@ -209,6 +209,7 @@ struct CLIArgs {
     std::string cpu_traversal = "dfs";
     std::string cfr_updates = "alternating";
     std::string state_precision = "auto";
+    std::string gpu_kernel = "auto";
 
     // Sprint 1 (market-beating plan): per-solve memory budget overrides.
     // Default 0 = use the SolverConfig defaults (6 GB host, 100 MB JSON,
@@ -406,6 +407,8 @@ CLIArgs parse_args(int argc, char* argv[]) {
             args.cfr_updates = argv[++i];
         } else if (arg == "--state-precision" && i + 1 < argc) {
             args.state_precision = argv[++i];
+        } else if (arg == "--gpu-kernel" && i + 1 < argc) {
+            args.gpu_kernel = argv[++i];
         } else if (arg == "--include-scalar") {
             args.include_scalar = 1;
         } else if (arg == "--benchmark-case" && i + 1 < argc) {
@@ -538,6 +541,14 @@ Arguments:
                            bits only when 32 would not fit the memory budget.
                            16 needs the levelized CPU backend's depth-first
                            path (no node locks, a POSTFLOP schedule).
+  --gpu-kernel <auto|classic|street>
+                           GPU kernel for flops. street compiles its code for
+                           the spot (seconds for a new menu or range size, then
+                           cached), runs about ten times as fast and keeps
+                           16-bit state; it needs the CUDA run-time compiler,
+                           exact iso and no node locks. auto (default): street
+                           when the spot is large enough to gain from it, or
+                           does not fit the old one; classic: always the old one.
   --bet-sizing <json>      Pio-style menus per player and street, e.g.
                            {"oop":{"flop":{"bet":["33%","75%"],"raise":["2.5x"],
                            "donk":[],"allin":true},...},"ip":{...},
@@ -1460,7 +1471,9 @@ std::string result_to_json(
         json << "    \"cpu_simd\": \"" << escape_json(r.cpu_simd) << "\",\n";
         json << "    \"cpu_threads_effective\": " << r.cpu_threads_effective << ",\n";
         json << "    \"cpu_backend_kind\": \"" << escape_json(r.cpu_backend_kind) << "\",\n";
-        json << "    \"state_precision\": \"" << escape_json(r.state_precision) << "\"\n";
+        json << "    \"state_precision\": \"" << escape_json(r.state_precision) << "\",\n";
+        json << "    \"gpu_kernel\": \"" << escape_json(r.gpu_kernel) << "\",\n";
+        json << "    \"gpu_kernel_reason\": \"" << escape_json(r.gpu_kernel_reason) << "\"\n";
         json << "  },\n";
     }
 
@@ -2355,6 +2368,15 @@ static int run_main(int argc, char* argv[]) {
         } else {
             throw std::invalid_argument("Invalid --state-precision value: " + args.state_precision);
         }
+        if (args.gpu_kernel == "auto") {
+            config.gpu_kernel = SolverConfig::GpuKernel::AUTO;
+        } else if (args.gpu_kernel == "classic") {
+            config.gpu_kernel = SolverConfig::GpuKernel::CLASSIC;
+        } else if (args.gpu_kernel == "street") {
+            config.gpu_kernel = SolverConfig::GpuKernel::STREET;
+        } else {
+            throw std::invalid_argument("Invalid --gpu-kernel value: " + args.gpu_kernel);
+        }
 
         // v1.4.0 Phase 2: apply --cpu-simd policy. set_policy() is idempotent
         // and re-resolves the kernel table on next call to kernels(). Done
@@ -2555,7 +2577,9 @@ static int run_main(int argc, char* argv[]) {
                       << "    \"cpu_simd\": \"" << escape_json(r.cpu_simd) << "\",\n"
                       << "    \"cpu_threads_effective\": " << r.cpu_threads_effective << ",\n"
                       << "    \"cpu_backend_kind\": \"" << escape_json(r.cpu_backend_kind) << "\",\n"
-                      << "    \"state_precision\": \"" << escape_json(r.state_precision) << "\"\n"
+                      << "    \"state_precision\": \"" << escape_json(r.state_precision) << "\",\n"
+                      << "    \"gpu_kernel\": \"" << escape_json(r.gpu_kernel) << "\",\n"
+                      << "    \"gpu_kernel_reason\": \"" << escape_json(r.gpu_kernel_reason) << "\"\n"
                       << "  }";
 
             // Roadmap ④: Exact-mode feasibility pre-flight. When the caller

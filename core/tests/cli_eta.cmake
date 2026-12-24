@@ -23,7 +23,10 @@
 # its own measurement. A GPU busy with other work reads as "optimistic" —
 # check nvidia-smi before believing a low ratio.
 #
-# Usage: cmake -DEXE=<deepsolver_core path> -P cli_eta.cmake
+# KERNEL=street (2026-12-24): the same menu on the street kernel, which has its
+# own model (and solves with exact isomorphism only).
+#
+# Usage: cmake -DEXE=<deepsolver_core path> [-DKERNEL=street] -P cli_eta.cmake
 
 if(NOT EXE)
   message(FATAL_ERROR "pass -DEXE=<deepsolver_core path>")
@@ -37,6 +40,9 @@ set(SPOT --pot 100 --stack 500 --board AsKsQs --iso fast
     --flop-sizes 0.33,0.75 --turn-sizes 0.33,0.75 --river-sizes 0.33,0.75
     --backend gpu --gpu-memory-mb 24000 --host-memory-mb 16000
     --exploitability 0 --postsolve none --no-strategy-tree --no-progress)
+if(KERNEL STREQUAL "street")
+  list(APPEND SPOT --iso exact --gpu-kernel street)
+endif()
 
 # "12.345" -> 12345: a decimal string times 1000, truncated (math() is
 # integer-only). Bails out on anything else rather than misreading it.

@@ -7,6 +7,7 @@
  */
 
 #include "solver_backend.h"
+#include "street_backend.h"
 #include "cpu_backend.h"
 
 #ifdef DEEPSOLVER_USE_CUDA
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <cctype>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 namespace deepsolver {
@@ -151,6 +153,9 @@ std::string describe_cuda_gpu() { return ""; }
 std::string cuda_gpu_reject_reason() { return "Built without CUDA support."; }
 int cuda_compute_capability() { return 0; }
 uint64_t gpu_free_bytes() { return 0; }
+std::unique_ptr<StreetBackend> plan_street_backend(const SolverConfig&) {   // else in cuda/street/street_backend.cpp
+    throw std::runtime_error("Built without CUDA support.");
+}
 
 #endif
 

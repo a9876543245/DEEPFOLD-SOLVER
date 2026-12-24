@@ -412,6 +412,7 @@ inline SolverConfig subgame_config_for_leaf(const SolverConfig& base,
     sub.board_size = static_cast<uint8_t>(base.board_size + 1);
     sub.pot = trunk.pots[leaf];
     sub.effective_stack = trunk.stacks[leaf];
+    sub.gpu_kernel = SolverConfig::GpuKernel::AUTO;   // the street kernel solves flops only
 
     const SizingMenus menus = resolve_sizing_menus(base);
     sub.bet_sizing.custom = true;

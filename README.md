@@ -16,6 +16,7 @@ DEEPFOLD-SOLVER is the desktop GTO solver from [DEEPFOLD](https://deepfold.co). 
 ### Engine that uses every core you have
 
 - **Dual-backend DCFR** — GPU when you have one, CPU when you don't, identical numerical strategy either way. The GPU path ships native CUDA SASS for Turing / Ampere / Ada / Hopper, with PTX-JIT forward-compat for Blackwell. The CPU path is a BFS-flat "levelized" CFR backend that scales linearly across physical cores instead of capping at two threads.
+- **GPU code written for your spot** — on a flop, the engine generates GPU kernels for exactly the betting tree you set up and compiles them on your machine. That is typically 4–5× faster than general-purpose kernels, in about a sixth of the graphics memory: on an RTX 5090, a 100bb 3-bet pot with the Standard sizes solves exactly, to 0.5% of the pot, in about 3 seconds and 1–2 GB, and a single-raised pot with the Lean sizes in 4–6 seconds and 2–7 GB. The first solve with a new set of sizes takes a few seconds longer.
 - **Runtime CPUID dispatch** — AVX2 kernels on Haswell-and-newer, scalar fallback on older silicon. One binary, no separate build, no startup crashes on pre-2013 CPUs.
 - **Per-commit parity gate** — every build re-verifies that `reference vs levelized`, `scalar vs AVX2`, and `1-thread vs N-thread` paths emit bit-identical strategies. The fast path can never silently drift from the correctness oracle.
 
@@ -132,7 +133,7 @@ Requires:
 - **Node.js 20+** + **npm**
 - **Rust 1.78+** (`rustup`)
 - **CMake 3.20+** + **MSVC 2022** (Windows)
-- **CUDA Toolkit 12.x** (optional — CPU build works without)
+- **CUDA Toolkit 12.9+** (optional — CPU build works without)
 
 ```sh
 git clone https://github.com/a9876543245/DEEPFOLD-SOLVER.git
@@ -154,7 +155,10 @@ npm run tauri dev
 > the precompiled engine sidecar (`src-tauri/binaries/`) are NOT in this
 > repository — they ship inside the official installer. Builds from source
 > won't have a populated chart browser unless you provide your own
-> `gto_output/` directory at the repo root in the same JSON schema. Sign-in
+> `gto_output/` directory at the repo root in the same JSON schema. Put the
+> engine you built and, from the `bin\x64` folder of the CUDA toolkit,
+> `nvrtc64_130_0.dll` and `nvrtc-builtins64_132.dll` (the compiler for the
+> per-spot GPU kernels) into `src-tauri/binaries/`. Sign-in
 > additionally requires `DEEPFOLD_GOOGLE_CLIENT_SECRET` set in the build
 > environment (without it, OAuth will fail at runtime).
 

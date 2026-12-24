@@ -3,12 +3,31 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <set>
 #include <utility>
 #include <vector>
 
 #include "cpu_simd.h"
 
 namespace deepsolver {
+
+/// 2026-12-24: the averaged strategy of a backend that keeps neither rows nor
+/// sums per tree node (street_backend.h), and the values under it. It owns
+/// what it reads, so it outlives its backend; the tree it answers for stays
+/// with the Solver.
+class StrategySource {
+public:
+    virtual ~StrategySource() = default;
+    /// Node `node`'s row [a * nc + c] into `out`; false when it has none.
+    virtual bool row(uint32_t node, std::vector<float>& out) const = 0;
+    /// What Solver::cpu_ev_traverse() records, for those of `nodes` at which
+    /// `player` acts: his counterfactual value per hand, and the opponent's
+    /// reach mass that can be dealt alongside it (0: no value for this hand).
+    virtual void values(int player, const std::set<uint32_t>& nodes,
+                        std::map<uint32_t, std::vector<float>>& vals,
+                        std::map<uint32_t, std::vector<float>>& opp) const = 0;
+};
 
 /// 2026-10-08: the averaged strategy every postsolve pass and output reads —
 /// per player node a row [a * nc + c], summing to 1 over actions per hand.
@@ -31,6 +50,8 @@ public:
     FinalStrategy() = default;
     explicit FinalStrategy(std::vector<std::vector<float>> rows)
         : rows_(std::move(rows)) {}
+    explicit FinalStrategy(std::unique_ptr<const StrategySource> source)
+        : source_(std::move(source)) {}
     // Moves keep an adopted buffer's address (vector moves steal it); a copy
     // would still point into the source's buffers.
     FinalStrategy(FinalStrategy&&) = default;
@@ -56,11 +77,15 @@ public:
         return f;
     }
 
-    bool empty() const { return rows_.empty() && !view_; }
+    bool empty() const { return rows_.empty() && !view_ && !source_; }
+
+    /// Set when this strategy comes from a StrategySource (which knows no locks).
+    const StrategySource* source() const { return source_.get(); }
 
     /// Node `node`'s row (na * nc floats), or nullptr when it has none.
     /// Materialized rows are returned in place; a view decodes into `scratch`.
     const float* row(uint32_t node, std::vector<float>& scratch) const {
+        if (source_) return source_->row(node, scratch) ? scratch.data() : nullptr;
         if (!view_) {
             if (node >= rows_.size() || rows_[node].empty()) return nullptr;
             return rows_[node].data();
@@ -151,6 +176,7 @@ private:
     }
 
     std::vector<std::vector<float>> rows_;
+    std::unique_ptr<const StrategySource> source_;
     bool view_ = false;
     const float* sums_ = nullptr;
     const uint16_t* sums16_ = nullptr;

@@ -16,6 +16,7 @@ DEEPFOLD-SOLVER は [DEEPFOLD](https://deepfold.co) のデスクトップ GTO �
 ### 全ての CPU コアを使い切るエンジン
 
 - **デュアル後端 DCFR** — GPU があれば GPU、なければ CPU、どちらでも数値戦略は完全一致。GPU パスは Turing / Ampere / Ada / Hopper のネイティブ CUDA SASS を同梱、Blackwell は PTX-JIT 前方互換。CPU パスは BFS-flat「levelized」CFR 後端で、2 スレッドで頭打ちするのではなく物理コア数まで線形にスケール。
+- **スポット専用に生成する GPU コード** — フロップでは、設定したベットツリー専用の GPU カーネルをエンジンが生成し、お使いの PC 上でその場でコンパイルします。通常は汎用カーネルより 4〜5 倍速く、GPU メモリは約 6 分の 1 です。RTX 5090 なら、100bb の 3-Bet ポット(Standard サイズ)は約 3 秒・1〜2 GB、Lean サイズのシングルレイズポットは 4〜6 秒・2〜7 GB で、ポットの 0.5% まで厳密に解けます。新しいサイズの組み合わせでは、初回だけ数秒長くかかります。
 - **ランタイム CPUID ディスパッチ** — Haswell 以降は AVX2 カーネル、それより古い CPU は scalar に自動フォールバック。単一バイナリ、別ビルド不要、2013 年以前の CPU でも起動時クラッシュなし。
 - **コミット毎の parity gate** — `reference vs levelized`、`scalar vs AVX2`、`1 スレッド vs N スレッド` の全パスがビット単位で同一の戦略を出力することを毎ビルド検証。高速パスが正確性 oracle から無音で乖離することはありません。
 
@@ -132,7 +133,7 @@ GPU と SIMD はどちらも自動検出。右上のステータスピルで **C
 - **Node.js 20+** + **npm**
 - **Rust 1.78+**(`rustup`)
 - **CMake 3.20+** + **MSVC 2022**(Windows)
-- **CUDA Toolkit 12.x**(オプション — CPU ビルドは不要)
+- **CUDA Toolkit 12.9 以降**(オプション — CPU ビルドは不要)
 
 ```sh
 git clone https://github.com/a9876543245/DEEPFOLD-SOLVER.git
@@ -154,7 +155,10 @@ npm run tauri dev
 > プリビルド済みエンジンサイドカー(`src-tauri/binaries/`)は **このリポジトリ
 > には含まれていません**。公式インストーラーにのみ同梱されています。ソースから
 > ビルドした版にはチャートデータが入らないため、必要なら同じ JSON スキーマで
-> `gto_output/` ディレクトリをリポジトリルートに自分で用意してください。サインインは
+> `gto_output/` ディレクトリをリポジトリルートに自分で用意してください。ビルドした
+> エンジンと、CUDA ツールキットの `bin\x64` フォルダーにある `nvrtc64_130_0.dll`、
+> `nvrtc-builtins64_132.dll`(スポット専用 GPU カーネルのコンパイラ)は
+> `src-tauri/binaries/` に置いてください。サインインは
 > ビルド環境に `DEEPFOLD_GOOGLE_CLIENT_SECRET` の env var を設定する必要があります
 > (未設定の場合、OAuth は実行時に失敗します)。
 

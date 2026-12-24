@@ -146,6 +146,11 @@ else()
     set_source_files_properties(src/cpu_kernels_avx2.cpp
         PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
 endif()
+# Headers it includes: characters outside an East Asian code page (C4819), getenv (C4996).
+if(MSVC)
+    set_source_files_properties(cuda/street/street_backend.cpp
+        PROPERTIES COMPILE_OPTIONS "/utf-8;/wd4819;/wd4996")
+endif()
 
 # ============================================================================
 # Executable Target
@@ -155,6 +160,7 @@ if(HAVE_CUDA)
         cuda/cfr_kernel.cu
         cuda/eval_kernel.cu
         cuda/gpu_backend.cu
+        cuda/street/street_backend.cpp
     )
     add_executable(deepsolver_core ${CORE_SOURCES} ${CUDA_SOURCES})
     target_compile_definitions(deepsolver_core PRIVATE DEEPSOLVER_USE_CUDA)
@@ -755,6 +761,7 @@ if(BUILD_TESTS)
             cuda/cfr_kernel.cu
             cuda/eval_kernel.cu
             cuda/gpu_backend.cu
+            cuda/street/street_backend.cpp
         )
         target_compile_definitions(test_gpu_postsolve PRIVATE DEEPSOLVER_USE_CUDA)
         target_include_directories(test_gpu_postsolve PRIVATE
@@ -773,9 +780,16 @@ if(BUILD_TESTS)
                 "$<$<COMPILE_LANGUAGE:CXX>:/EHsc>")
             target_link_options(test_gpu_postsolve PRIVATE "/STACK:16777216")
         endif()
-        add_test(NAME GpuPostsolveParity COMMAND test_gpu_postsolve)
+        add_test(NAME GpuPostsolveParity COMMAND test_gpu_postsolve --suite=postsolve)
         set_tests_properties(GpuPostsolveParity PROPERTIES
             LABELS "smoke;gpu" TIMEOUT 60)
+
+        # 2026-12-24: the street kernel (--gpu-kernel street) against the CPU
+        # traversal and the classic kernel, and what it leaves to the latter.
+        # Its kernels are compiled at run time: slower the first time.
+        add_test(NAME StreetKernelParity COMMAND test_gpu_postsolve --suite=street)
+        set_tests_properties(StreetKernelParity PROPERTIES
+            LABELS "smoke;gpu;parity" TIMEOUT 180)
 
         # Node-locked GPU solves must be bit-exact across runs (rank-blocker
         # bucket scatter uses order-independent fixed-point accumulation —
@@ -851,11 +865,13 @@ if(BUILD_TESTS)
         # state (1.47 GB) + dense EV/valid upload (0.42 GB) = 1.89 GB > 1.5
         # GB → gate rebuilds collapsed and the solve completes approximated.
         # Deterministic: explicit --gpu-memory-mb, no free-VRAM probe.
+        # 2026-12-24: pinned to the classic kernel, whose gate this is; AUTO
+        # solves the enumerated tree on the street kernel, which fits.
         add_test(NAME CliMonoStateGateCollapse
             COMMAND deepsolver_core
                 --pot 100 --stack 500 --board Ah9h4h
                 --iterations 5 --backend gpu --postsolve none
-                --gpu-memory-mb 1500 --no-strategy-tree)
+                --gpu-memory-mb 1500 --no-strategy-tree --gpu-kernel classic)
         set_tests_properties(CliMonoStateGateCollapse PROPERTIES
             LABELS "smoke;gpu;memory" TIMEOUT 60
             # Emitted only when the gate fired AND the collapsed rebuild solved.
@@ -895,12 +911,16 @@ if(BUILD_TESTS)
         # the measured peak RSS of the same run. Red before the 2026-08-03
         # recalibration (−17.9% on this fixture), which is what B1b inc 2
         # exposed by removing the over-charge that hid it.
-        add_test(NAME CliPeakHostNotUnder
-            COMMAND ${CMAKE_COMMAND}
-                -DEXE=$<TARGET_FILE:deepsolver_core> -DCASE=peak_host_not_under
-                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_budget_gates.cmake)
-        set_tests_properties(CliPeakHostNotUnder PROPERTIES
-            LABELS "smoke;gpu;memory" TIMEOUT 180)
+        # 2026-12-24: once per GPU kernel, as each has its own model.
+        foreach(kernel classic street)
+            add_test(NAME CliPeakHostNotUnder_${kernel}
+                COMMAND ${CMAKE_COMMAND}
+                    -DEXE=$<TARGET_FILE:deepsolver_core> -DCASE=peak_host_not_under
+                    -DKERNEL=${kernel}
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_budget_gates.cmake)
+            set_tests_properties(CliPeakHostNotUnder_${kernel} PROPERTIES
+                LABELS "smoke;gpu;memory" TIMEOUT 180)
+        endforeach()
 
         # 2026-09-11: signed-count GEMM + iso fold kernel vs the dense per-
         # terminal kernel on the same reach (DEEPSOLVER_RB_SELFCHECK), on a
@@ -922,6 +942,13 @@ if(BUILD_TESTS)
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_eta.cmake)
         set_tests_properties(CliGpuEtaWithin2x PROPERTIES
             LABELS "smoke;gpu" TIMEOUT 120)
+        # 2026-12-24: the same for the street kernel, which has its own model.
+        add_test(NAME CliGpuEtaStreetWithin2x
+            COMMAND ${CMAKE_COMMAND}
+                -DEXE=$<TARGET_FILE:deepsolver_core> -DKERNEL=street
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_eta.cmake)
+        set_tests_properties(CliGpuEtaStreetWithin2x PROPERTIES
+            LABELS "smoke;gpu" TIMEOUT 120)
 
         # ----------------------------------------------------------------
         # Stage 3: GPU subgame streaming validation. SAME source as the CPU
@@ -940,6 +967,7 @@ if(BUILD_TESTS)
             cuda/cfr_kernel.cu
             cuda/eval_kernel.cu
             cuda/gpu_backend.cu
+            cuda/street/street_backend.cpp
         )
         target_compile_definitions(test_decomposition_gpu PRIVATE DEEPSOLVER_USE_CUDA)
         target_include_directories(test_decomposition_gpu PRIVATE
